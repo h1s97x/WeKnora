@@ -1,0 +1,21 @@
+# 分支详情页的自定义按钮，手动触发上游同步。
+# 对应 .cnb.yml 中的 web_trigger_sync_upstream 事件。
+branch:
+  - buttons:
+      - name: 同步上游
+        description: 拉取上游 GitHub 仓库最新代码并同步到当前分支
+        event: web_trigger_sync_upstream
+        inputs:
+          SYNC_BRANCH:
+            name: 同步分支
+            type: input
+            default: main
+          FORCE:
+            name: 强制覆盖
+            type: select
+            default: "false"
+            options:
+              - name: 否（仅快进，保留本地提交）
+                value: "false"
+              - name: 是（强制对齐上游，丢弃本地提交）
+                value: "true"
