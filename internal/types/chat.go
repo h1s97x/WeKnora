@@ -200,7 +200,9 @@ type FunctionCall struct {
 
 // ChatResponse chat response
 type ChatResponse struct {
-	Content string `json:"content"`
+	// ReplayModelKey identifies the backup that issued opaque provider state.
+	ReplayModelKey string `json:"-" swaggerignore:"true"`
+	Content        string `json:"content"`
 	// ReasoningContent 是支持思考链的模型（DeepSeek thinking、小米 MiMo、vLLM reasoning 等）
 	// 在本轮输出的推理内容。需要在后续多轮请求中原样回传给那些严格校验的供应商。
 	ReasoningContent string `json:"reasoning_content,omitempty"`
@@ -238,6 +240,8 @@ const (
 	ResponseTypeReferences ResponseType = "references"
 	// Thinking response type (for agent thought process)
 	ResponseTypeThinking ResponseType = "thinking"
+	// ResponseTypeProgress carries a user-visible intermediate update.
+	ResponseTypeProgress ResponseType = "progress"
 	// Tool call response type (for agent tool invocations)
 	ResponseTypeToolCall ResponseType = "tool_call"
 	// Tool result response type (for agent tool results)
@@ -246,6 +250,15 @@ const (
 	ResponseTypeInstallOutput ResponseType = "install_output"
 	// ResponseTypeCommandOutput updates the pending tool card without completing it.
 	ResponseTypeCommandOutput ResponseType = "command_output"
+	// ResponseTypeWorkStarted is a background work event of shared design §7.
+	// Features emit it through service.BackgroundEventEmitter, which picks the stream.
+	ResponseTypeWorkStarted ResponseType = "work_started"
+	// ResponseTypeWorkEvent is a background work event of shared design §7.
+	// Features emit it through service.BackgroundEventEmitter, which picks the stream.
+	ResponseTypeWorkEvent ResponseType = "work_event"
+	// ResponseTypeWorkFinished is a background work event of shared design §7.
+	// Features emit it through service.BackgroundEventEmitter, which picks the stream.
+	ResponseTypeWorkFinished ResponseType = "work_finished"
 	// Error response type
 	ResponseTypeError ResponseType = "error"
 	// Reflection response type (for agent reflection)
@@ -328,6 +341,11 @@ const FinishReasonIncomplete = "incomplete"
 const StreamEndedEarlyError = "the model's response ended before it finished (connection interrupted)"
 
 type StreamResponse struct {
+	// ReplayModelKey identifies the backup that issued opaque provider state.
+	ReplayModelKey string `json:"-" swaggerignore:"true"`
+	// Internal transport information for routing and agent retry decisions.
+	StreamCause         error                  `json:"-" swaggerignore:"true"`
+	NoReplay            bool                   `json:"-" swaggerignore:"true"`
 	ID                  string                 `json:"id"`
 	ResponseType        ResponseType           `json:"response_type"`
 	Content             string                 `json:"content"`

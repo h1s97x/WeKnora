@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -34,6 +35,11 @@ type MCPServiceHandler struct {
 	// runResumer continues a run suspended on an approval once it is
 	// answered. Nil leaves such answers to the reaper, which closes the run.
 	runResumer RunResumer
+	// scheduledPrompt queues automation-owned continuations without starting a chat run.
+	scheduledPrompt func(context.Context, *types.AgentPrompt) bool
+	// grants are the callers' remembered agent approvals.
+	grants      interfaces.AgentGrantRepository
+	secureForms secureFormSubmitter
 }
 
 // RunResumer continues an agent run that ended suspended on prompt, now
@@ -44,6 +50,11 @@ type RunResumer interface {
 
 // SetRunResumer wires the resumer of suspended runs.
 func (h *MCPServiceHandler) SetRunResumer(r RunResumer) { h.runResumer = r }
+
+// SetScheduledPromptRouter routes automation approvals to their scheduler.
+func (h *MCPServiceHandler) SetScheduledPromptRouter(f func(context.Context, *types.AgentPrompt) bool) {
+	h.scheduledPrompt = f
+}
 
 // NewMCPServiceHandler creates a new MCP service handler
 func NewMCPServiceHandler(
@@ -80,23 +91,92 @@ func (h *MCPServiceHandler) mcpServiceResponses(
 	return resp
 }
 
+// MCPServiceAuthRequest is auth_config when creating an MCP service.
+type MCPServiceAuthRequest struct {
+	// auth_type 留空表示无认证；bearer 发送 token，api_key 按 api_key_header 发送密钥
+	AuthType string `json:"auth_type" enums:"api_key,bearer,oauth" extensions:"x-agent"`
+	// api_key 认证使用的请求头，默认 X-API-Key
+	APIKeyHeader  string            `json:"api_key_header" extensions:"x-agent"`
+	APIKey        string            `json:"api_key"`
+	Token         string            `json:"token"`
+	CustomHeaders map[string]string `json:"custom_headers"`
+	Scopes        []string          `json:"scopes"`
+	ClientID      string            `json:"client_id"`
+	// Session secrets sent as request headers on tool calls
+	DynamicHeaders []types.MCPDynamicHeader `json:"dynamic_headers"`
+}
+
+// CreateMCPServiceRequest is the body of POST /mcp-services.
+type CreateMCPServiceRequest struct {
+	// 服务名称，空间内唯一
+	Name        string `json:"name" binding:"required" extensions:"x-agent"`
+	Description string `json:"description"`
+	// 告诉智能体何时、如何使用该服务
+	UsageInstructions string `json:"usage_instructions" extensions:"x-agent,x-agent-max-bytes=48000"`
+	Enabled           *bool  `json:"enabled"`
+	// 传输方式
+	TransportType string `json:"transport_type" binding:"required" enums:"sse,http-streamable" extensions:"x-agent"`
+	// 服务地址（http 或 https）
+	URL            string                   `json:"url" binding:"required" extensions:"x-agent"`
+	Headers        map[string]string        `json:"headers"`
+	AuthConfig     *MCPServiceAuthRequest   `json:"auth_config"`
+	AdvancedConfig *types.MCPAdvancedConfig `json:"advanced_config"`
+}
+
+// UpdateMCPServiceRequest is the body of PUT /mcp-services/{id}. Only the
+// fields present change.
+type UpdateMCPServiceRequest struct {
+	// 新的服务名称
+	Name        *string `json:"name" extensions:"x-agent"`
+	Description *string `json:"description"`
+	// 新的使用说明，1 到 16000 个字符
+	UsageInstructions *string `json:"usage_instructions" extensions:"x-agent,x-agent-max-bytes=48000"`
+	// 启用或停用该服务
+	Enabled *bool `json:"enabled" extensions:"x-agent"`
+	// 新的传输方式
+	TransportType *string `json:"transport_type" enums:"sse,http-streamable" extensions:"x-agent"`
+	// 新的服务地址（http 或 https）
+	URL            *string                      `json:"url" extensions:"x-agent"`
+	Headers        map[string]string            `json:"headers"`
+	AuthConfig     *MCPServiceAuthUpdateRequest `json:"auth_config"`
+	AdvancedConfig *types.MCPAdvancedConfig     `json:"advanced_config"`
+	// The updated_at the client last read. When set, the update fails with 409
+	// if the service has changed since, instead of overwriting that change.
+	ExpectedUpdatedAt *time.Time `json:"expected_updated_at"`
+}
+
+// MCPServiceAuthUpdateRequest is auth_config in an MCP service update. Secrets
+// are not read here; they go through /credentials.
+type MCPServiceAuthUpdateRequest struct {
+	AuthType              string            `json:"auth_type" enums:"api_key,bearer,oauth"`
+	APIKeyHeader          string            `json:"api_key_header"`
+	CustomHeaders         map[string]string `json:"custom_headers"`
+	Scopes                []string          `json:"scopes"`
+	AuthServerMetadataURL string            `json:"auth_server_metadata_url"`
+	ClientID              string            `json:"client_id"`
+	// Omission keeps the mapping unless the URL or transport changes. An empty list clears it.
+	DynamicHeaders []types.MCPDynamicHeader `json:"dynamic_headers"`
+}
+
 // CreateMCPService godoc
 // @Summary      创建MCP服务
 // @Description  创建新的MCP服务配置
 // @Tags         MCP服务
 // @Accept       json
 // @Produce      json
-// @Param        request  body      types.MCPService  true  "MCP服务配置"
+// @Param        request  body      CreateMCPServiceRequest  true  "MCP服务配置"
 // @Success      200      {object}  handler.DataResponse{data=dto.MCPServiceResponse}  "创建的MCP服务"
 // @Failure      400      {object}  errors.AppError         "请求参数错误"
 // @Security     Bearer
 // @Security     ApiKeyAuth
+// @x-agent      {"id":"mcp_service.create","risk":"write","role":"admin","label_param":"name","always_confirm":true}
+// @x-agent-hint "Adds a remote MCP service (SSE or HTTP Streamable) and turns it on. Take the URL from the user or the service's own documentation. It never carries a key or token: for a service that needs one, set auth_type (api_key, bearer or oauth) and afterwards give the user open_page with mcp_service_id so they enter the credential or authorize. Every agent set to use all MCP services starts calling the new URL, so this always asks the user. Then check it with mcp_service.test."
 // @Router       /mcp-services [post]
 func (h *MCPServiceHandler) CreateMCPService(c *gin.Context) {
 	ctx := c.Request.Context()
 
-	service := types.MCPService{Enabled: true}
-	if err := c.ShouldBindJSON(&service); err != nil {
+	input := types.MCPService{Enabled: true}
+	if err := c.ShouldBindJSON(&input); err != nil {
 		logger.Error(ctx, "Failed to parse MCP service request", err)
 		c.Error(errors.NewBadRequestError(err.Error()))
 		return
@@ -108,7 +188,15 @@ func (h *MCPServiceHandler) CreateMCPService(c *gin.Context) {
 		c.Error(errors.NewBadRequestError("Workspace ID cannot be empty"))
 		return
 	}
-	service.TenantID = tenantID
+	// Only copy workspace-editable fields. Ownership, builtin status, IDs
+	// and lifecycle fields must never come from the request.
+	service := types.MCPService{
+		TenantID: tenantID, Name: input.Name, Description: input.Description,
+		UsageInstructions: input.UsageInstructions, Enabled: input.Enabled,
+		TransportType: input.TransportType, URL: input.URL, Headers: input.Headers,
+		AuthConfig: input.AuthConfig, AdvancedConfig: input.AdvancedConfig,
+		StdioConfig: input.StdioConfig, EnvVars: input.EnvVars,
+	}
 
 	// SSRF validation for MCP service URL
 	if service.URL != nil && *service.URL != "" {
@@ -125,8 +213,12 @@ func (h *MCPServiceHandler) CreateMCPService(c *gin.Context) {
 	}
 
 	if err := h.mcpServiceService.CreateMCPService(ctx, &service); err != nil {
+		if stderrors.Is(err, types.ErrInvalidMCPDynamicHeaders) {
+			_ = c.Error(errors.NewBadRequestError(err.Error()))
+			return
+		}
 		logger.ErrorWithFields(ctx, err, map[string]interface{}{"service_name": secutils.SanitizeForLog(service.Name)})
-		c.Error(errors.NewInternalServerError("Failed to create MCP service: " + err.Error()))
+		_ = c.Error(errors.NewInternalServerError("Failed to create MCP service"))
 		return
 	}
 
@@ -151,6 +243,8 @@ func (h *MCPServiceHandler) CreateMCPService(c *gin.Context) {
 // @Failure      403  {object}  errors.AppError         "无权使用该共享智能体"
 // @Security     Bearer
 // @Security     ApiKeyAuth
+// @x-agent      {"id":"mcp_service.list","risk":"read","max_items":200}
+// @x-agent-hint "Lists the workspace's MCP services by name, with whether each is enabled. Connection details and credentials are not shown; the user manages MCP services in the settings."
 // @Router       /mcp-services [get]
 func (h *MCPServiceHandler) ListMCPServices(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -237,11 +331,12 @@ func (h *MCPServiceHandler) listSharedAgentMCPServices(c *gin.Context, agent *ty
 // @Tags         MCP服务
 // @Accept       json
 // @Produce      json
-// @Param        id   path      string  true  "MCP服务ID"
+// @Param        id   path      string  true  "MCP服务ID"  extensions(x-agent=mcp_service_id)
 // @Success      200  {object}  handler.DataResponse{data=dto.MCPServiceResponse}  "MCP服务详情"
 // @Failure      404  {object}  errors.AppError         "服务不存在"
 // @Security     Bearer
 // @Security     ApiKeyAuth
+// @x-agent      {"id":"mcp_service.get","risk":"read"}
 // @Router       /mcp-services/{id} [get]
 func (h *MCPServiceHandler) GetMCPService(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -272,16 +367,19 @@ func (h *MCPServiceHandler) GetMCPService(c *gin.Context) {
 
 // UpdateMCPService godoc
 // @Summary      更新MCP服务
-// @Description  更新MCP服务配置
+// @Description  更新 MCP 服务配置。更换地址或传输方式会清除动态请求头映射，需在保存后重新配置。
 // @Tags         MCP服务
 // @Accept       json
 // @Produce      json
-// @Param        id       path      string  true  "MCP服务ID"
-// @Param        request  body      object  true  "更新字段"
+// @Param        id       path      string                   true  "MCP服务ID"  extensions(x-agent=mcp_service_id)
+// @Param        request  body      UpdateMCPServiceRequest  true  "更新字段"
 // @Success      200      {object}  handler.DataResponse{data=dto.MCPServiceResponse}  "更新后的MCP服务"
 // @Failure      400      {object}  errors.AppError         "请求参数错误"
+// @Failure      409      {object}  errors.AppError         "服务已被修改，请重新加载后再保存"
 // @Security     Bearer
 // @Security     ApiKeyAuth
+// @x-agent      {"id":"mcp_service.update","risk":"write","role":"admin","target":"mcp_service.get","label":"name"}
+// @x-agent-hint "Changes the listed settings of an MCP service. Turning a service off stops every agent from using it. Changing url or transport_type clears dynamic header mappings, API keys, tokens and custom headers. Reconfigure mappings separately via the API. Give the user open_page with mcp_service_id to re-enter credentials. OAuth services cannot be moved here. Built-in services cannot be changed."
 // @Router       /mcp-services/{id} [put]
 func (h *MCPServiceHandler) UpdateMCPService(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -309,6 +407,16 @@ func (h *MCPServiceHandler) UpdateMCPService(c *gin.Context) {
 
 	// Track which fields are being updated
 	updateFields := make(map[string]bool)
+
+	if raw, present := updateData["expected_updated_at"]; present && raw != nil {
+		text, _ := raw.(string)
+		expected, err := time.Parse(time.RFC3339Nano, text)
+		if err != nil {
+			_ = c.Error(errors.NewBadRequestError("expected_updated_at must be an RFC 3339 timestamp"))
+			return
+		}
+		service.UpdatedAt = expected
+	}
 
 	if raw, exists := updateData["usage_instructions"]; exists {
 		instructions, ok := raw.(string)
@@ -447,6 +555,21 @@ func (h *MCPServiceHandler) UpdateMCPService(c *gin.Context) {
 			service.AuthConfig.ClientID = strings.TrimSpace(clientID)
 			updateFields["client_id"] = true
 		}
+		// Like custom_headers: absent or null keeps the stored mapping, a list
+		// replaces it and an empty list removes it.
+		if raw, present := authConfig["dynamic_headers"]; present && raw != nil {
+			list, ok := raw.([]interface{})
+			if !ok {
+				_ = c.Error(errors.NewBadRequestError("dynamic_headers must be a list"))
+				return
+			}
+			mappings, err := decodeDynamicHeaders(list)
+			if err != nil {
+				_ = c.Error(errors.NewBadRequestError(err.Error()))
+				return
+			}
+			service.AuthConfig.DynamicHeaders = mappings
+		}
 	}
 	if advancedConfig, ok := updateData["advanced_config"].(map[string]interface{}); ok {
 		service.AdvancedConfig = &types.MCPAdvancedConfig{}
@@ -465,8 +588,15 @@ func (h *MCPServiceHandler) UpdateMCPService(c *gin.Context) {
 		c.Error(errors.NewBadRequestError(err.Error()))
 		return
 	}
-
 	if err := h.mcpServiceService.UpdateMCPService(ctx, &service, updateFields); err != nil {
+		if stderrors.Is(err, types.ErrMCPServiceChanged) {
+			_ = c.Error(errors.NewConflictError(types.ErrMCPServiceChanged.Error()))
+			return
+		}
+		if stderrors.Is(err, types.ErrMCPOAuthEndpointMove) || stderrors.Is(err, types.ErrInvalidMCPDynamicHeaders) {
+			_ = c.Error(errors.NewBadRequestError(err.Error()))
+			return
+		}
 		logger.ErrorWithFields(ctx, err, map[string]interface{}{"service_id": secutils.SanitizeForLog(serviceID)})
 		c.Error(errors.NewInternalServerError("Failed to update MCP service: " + err.Error()))
 		return
@@ -487,17 +617,33 @@ func (h *MCPServiceHandler) UpdateMCPService(c *gin.Context) {
 	})
 }
 
+// decodeDynamicHeaders reads the dynamic_headers list of an update body. The
+// result is non-nil even for an empty list, which removes the mapping.
+func decodeDynamicHeaders(raw []interface{}) ([]types.MCPDynamicHeader, error) {
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return nil, err
+	}
+	mappings := []types.MCPDynamicHeader{}
+	if err := json.Unmarshal(encoded, &mappings); err != nil {
+		return nil, fmt.Errorf("invalid dynamic_headers: %v", err)
+	}
+	return mappings, nil
+}
+
 // DeleteMCPService godoc
 // @Summary      删除MCP服务
 // @Description  删除指定的MCP服务
 // @Tags         MCP服务
 // @Accept       json
 // @Produce      json
-// @Param        id   path      string  true  "MCP服务ID"
+// @Param        id   path      string  true  "MCP服务ID"  extensions(x-agent=mcp_service_id)
 // @Success      200  {object}  handler.MessageResponse  "删除成功"
 // @Failure      500  {object}  errors.AppError         "服务器错误"
 // @Security     Bearer
 // @Security     ApiKeyAuth
+// @x-agent      {"id":"mcp_service.delete","risk":"destructive","role":"admin","target":"mcp_service.get","label":"name"}
+// @x-agent-hint "Deletes an MCP service with its saved credentials; agents that used it lose its tools. Cannot be undone; built-in services cannot be deleted."
 // @Router       /mcp-services/{id} [delete]
 func (h *MCPServiceHandler) DeleteMCPService(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -529,11 +675,13 @@ func (h *MCPServiceHandler) DeleteMCPService(c *gin.Context) {
 // @Tags         MCP服务
 // @Accept       json
 // @Produce      json
-// @Param        id   path      string  true  "MCP服务ID"
+// @Param        id   path      string  true  "MCP服务ID"  extensions(x-agent=mcp_service_id)
 // @Success      200  {object}  handler.DataResponse{data=types.MCPTestResult}  "测试结果"
 // @Failure      400  {object}  errors.AppError         "请求参数错误"
 // @Security     Bearer
 // @Security     ApiKeyAuth
+// @x-agent      {"id":"mcp_service.test","risk":"probe","role":"admin"}
+// @x-agent-hint "Connects to an MCP service with its saved settings and reports whether it works. success false comes with the reason in message; oauth_required means the user must authorize it in the MCP settings. List its tools with mcp_service.list_tools."
 // @Router       /mcp-services/{id}/test [post]
 func (h *MCPServiceHandler) TestMCPService(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -574,11 +722,13 @@ func (h *MCPServiceHandler) TestMCPService(c *gin.Context) {
 // @Tags         MCP服务
 // @Accept       json
 // @Produce      json
-// @Param        id   path      string  true  "MCP服务ID"
+// @Param        id   path      string  true  "MCP服务ID"  extensions(x-agent=mcp_service_id)
 // @Success      200  {object}  handler.DataResponse{data=[]types.MCPTool}  "工具列表"
 // @Failure      500  {object}  errors.AppError         "服务器错误"
 // @Security     Bearer
 // @Security     ApiKeyAuth
+// @x-agent      {"id":"mcp_service.list_tools","risk":"read","max_items":200}
+// @x-agent-hint "Lists the tools an MCP service offers, asking the service itself without saving a directory. Prefer mcp_service.get_metadata for ordinary directory queries; use this live query only when a current upstream check without saving is needed; to synchronize it use mcp_service.refresh_metadata. Use it to check that a service can do what an agent needs before binding it. An error means the service is unreachable; mcp_service.test says why."
 // @Router       /mcp-services/{id}/tools [get]
 func (h *MCPServiceHandler) GetMCPServiceTools(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -671,6 +821,9 @@ func (h *MCPServiceHandler) ListMCPToolApprovals(c *gin.Context) {
 type setMCPToolApprovalBody struct {
 	RequireApproval *bool `json:"require_approval"`
 	Enabled         *bool `json:"enabled"`
+	// Risk is read, probe, write or destructive; an empty string returns the
+	// tool to the risk its service declares.
+	Risk *string `json:"risk"`
 }
 
 // SetMCPToolApproval updates per-tool MCP policy fields. The route name is kept
@@ -678,13 +831,15 @@ type setMCPToolApprovalBody struct {
 //
 // SetMCPToolApproval godoc
 // @Summary      设置 MCP 工具策略
-// @Description  为指定 MCP 服务下的某个工具更新启用状态和/或人工审批要求。至少提供 require_approval 或 enabled 之一；省略的字段保持原值。
+// @Description  为指定 MCP 服务下的某个工具更新启用状态、人工审批要求和/或风险等级。
+// @Description  至少提供 require_approval、enabled、risk 之一；省略的字段保持原值。
+// @Description  risk 为 read/probe/write/destructive，空字符串表示改回按服务注解推断。
 // @Tags         MCP服务
 // @Accept       json
 // @Produce      json
 // @Param        id         path      string                  true  "MCP 服务 ID"
 // @Param        tool_name  path      string                  true  "工具名"
-// @Param        request    body      map[string]interface{}  true  "{require_approval?: bool, enabled?: bool}"
+// @Param        request    body      map[string]interface{}  true  "{require_approval?: bool, enabled?: bool, risk?: string}"
 // @Success      200        {object}  handler.SuccessResponse  "更新结果"
 // @Failure      400        {object}  errors.AppError         "请求参数错误"
 // @Failure      404        {object}  errors.AppError         "MCP 服务或工具不存在"
@@ -711,13 +866,17 @@ func (h *MCPServiceHandler) SetMCPToolApproval(c *gin.Context) {
 		c.Error(errors.NewBadRequestError(err.Error()))
 		return
 	}
-	if body.RequireApproval == nil && body.Enabled == nil {
-		c.Error(errors.NewBadRequestError("require_approval or enabled is required"))
+	if body.RequireApproval == nil && body.Enabled == nil && body.Risk == nil {
+		_ = c.Error(errors.NewBadRequestError("require_approval, enabled or risk is required"))
 		return
 	}
-	if err := h.mcpToolApprovalService.SetPolicy(
-		ctx, tenantID, serviceID, toolName, body.RequireApproval, body.Enabled,
-	); err != nil {
+	if err := h.mcpToolApprovalService.SetPolicy(ctx, tenantID, serviceID, toolName, types.MCPToolPolicyPatch{
+		RequireApproval: body.RequireApproval, Enabled: body.Enabled, Risk: body.Risk,
+	}); err != nil {
+		if stderrors.Is(err, types.ErrInvalidMCPToolPolicy) {
+			_ = c.Error(errors.NewBadRequestError(err.Error()))
+			return
+		}
 		if strings.Contains(err.Error(), "not found") {
 			c.Error(errors.NewNotFoundError(err.Error()))
 			return
@@ -732,6 +891,49 @@ type resolveToolApprovalBody struct {
 	Decision     string          `json:"decision" binding:"required"` // approve | reject
 	ModifiedArgs json.RawMessage `json:"modified_args"`
 	Reason       string          `json:"reason"`
+	// AllowInSession, on approve, also allows later calls of the same kind
+	// in the session, when the prompt offered that.
+	AllowInSession bool `json:"allow_in_session"`
+	// Scope and Access are only read by Lite host command approvals.
+	Scope  string `json:"scope"`
+	Access string `json:"access"`
+}
+
+func toolApprovalDecision(body resolveToolApprovalBody) (approval.Decision, error) {
+	dec := approval.Decision{Reason: body.Reason}
+	switch body.Decision {
+	case "approve":
+		dec.Approved = true
+		// Reject "null" / non-object payloads up front. Without this, "null"
+		// (4 bytes) passes the len>0 check and the downstream tool sees a nil
+		// argument map, silently losing the original args.
+		trimmed := strings.TrimSpace(string(body.ModifiedArgs))
+		if len(trimmed) > 0 && trimmed != "null" {
+			var probe map[string]interface{}
+			if err := json.Unmarshal(body.ModifiedArgs, &probe); err != nil || probe == nil {
+				return approval.Decision{}, fmt.Errorf("modified_args must be a non-null JSON object")
+			}
+			dec.ModifiedArgs = body.ModifiedArgs
+		}
+		dec.AllowInSession = body.AllowInSession
+	case "reject":
+		dec.Approved = false
+	default:
+		return approval.Decision{}, fmt.Errorf("decision must be approve or reject")
+	}
+	switch body.Scope {
+	case "", "once", "session":
+		dec.Scope = body.Scope
+	default:
+		return approval.Decision{}, fmt.Errorf("scope must be once or session")
+	}
+	switch body.Access {
+	case "", "read", "write":
+		dec.Access = body.Access
+	default:
+		return approval.Decision{}, fmt.Errorf("access must be read or write")
+	}
+	return dec, nil
 }
 
 // ResolveToolApproval completes a pending MCP tool approval (agent execution resumes).
@@ -743,7 +945,7 @@ type resolveToolApprovalBody struct {
 // @Accept       json
 // @Produce      json
 // @Param        pending_id  path      string                  true  "待审批记录 ID"
-// @Param        request     body      map[string]interface{}  true  "{decision: \"approve\"|\"reject\", reason?: string, modified_args?: object}"
+// @Param        request     body      map[string]interface{}  true  "{decision: \"approve\"|\"reject\", reason?: string, modified_args?: object, allow_in_session?: bool}"
 // @Success      200         {object}  map[string]interface{}  "审批结果"
 // @Failure      400         {object}  errors.AppError         "请求参数错误"
 // @Failure      404         {object}  errors.AppError         "待审批记录不存在"
@@ -767,26 +969,9 @@ func (h *MCPServiceHandler) ResolveToolApproval(c *gin.Context) {
 		c.Error(errors.NewBadRequestError(err.Error()))
 		return
 	}
-	dec := approval.Decision{Reason: body.Reason}
-	switch body.Decision {
-	case "approve":
-		dec.Approved = true
-		// Reject "null" / non-object payloads up front. Without this, "null"
-		// (4 bytes) passes the len>0 check and the downstream tool sees a nil
-		// argument map, silently losing the original args.
-		trimmed := strings.TrimSpace(string(body.ModifiedArgs))
-		if len(trimmed) > 0 && trimmed != "null" {
-			var probe map[string]interface{}
-			if err := json.Unmarshal(body.ModifiedArgs, &probe); err != nil || probe == nil {
-				c.Error(errors.NewBadRequestError("modified_args must be a non-null JSON object"))
-				return
-			}
-			dec.ModifiedArgs = body.ModifiedArgs
-		}
-	case "reject":
-		dec.Approved = false
-	default:
-		c.Error(errors.NewBadRequestError("decision must be approve or reject"))
+	dec, err := toolApprovalDecision(body)
+	if err != nil {
+		_ = c.Error(errors.NewBadRequestError(err.Error()))
 		return
 	}
 	principal, _ := types.PrincipalFromContext(ctx)
@@ -834,10 +1019,20 @@ func (h *MCPServiceHandler) finishResolve(c *gin.Context, pendingID string, res 
 		}
 		return
 	}
-	// A suspended run has ended; this replica now continues it.
+	// Scheduled runs resume through their scheduler, but the client must still
+	// reattach to their stream after answering a suspended prompt.
+	scheduled := h.scheduledPrompt != nil && h.scheduledPrompt(ctx, res.Prompt)
 	resumed := res.Resume && h.runResumer != nil
-	if resumed {
+	if router, ok := h.runResumer.(interface {
+		HandlesDelegatedPrompt(context.Context, *types.AgentPrompt) bool
+	}); !scheduled && ok && router.HandlesDelegatedPrompt(ctx, res.Prompt) {
+		resumed = false
+	}
+	if resumed && !scheduled {
 		h.runResumer.ResumeSuspendedRun(c, res.Prompt, res.OwnerGone, res.OwnerLeaseUntil)
+	}
+	if scheduled {
+		resumed = res.Resume
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "resumed": resumed})
 }
@@ -849,16 +1044,18 @@ type resolveAgentPromptBody struct {
 
 // ResolveAgentPrompt godoc
 // @Summary      回答 Agent 的交互请求
-// @Description  回答 Agent 运行中发起的交互（ask_user 提问或工具审批）。
+// @Description  回答 Agent 运行中发起的交互（ask_user 提问、工具审批，或由浏览器自动应答的页面读写）。
 // @Description  kind 须与交互一致，response 为该类型的回答 JSON（不接受未知字段）：
 // @Description  ask_user 为 {selected?, values?, text?, declined?}；
-// @Description  tool_approval 为 {approved: bool, modified_args?: object, reason?: string}。
-// @Description  返回 resumed=true 表示运行已挂起并在本次回答后恢复，客户端需重新接入该消息的事件流
+// @Description  tool_approval 为 {approved: bool, modified_args?: object, reason?: string, allow_in_session?: bool}；
+// @Description  page_action 为 {declined?, error?, location?, snapshot?, applied?: [{ref, label?, summary?}],
+// @Description  stayed?, return_path?}。
+// @Description  返回 resumed=true 表示挂起的运行已请求恢复（自动化由调度器恢复），客户端需携带 resume_pending_id 重新接入该消息的事件流
 // @Tags         Agent
 // @Accept       json
 // @Produce      json
 // @Param        prompt_id  path      string                  true  "交互 ID（事件中的 pending_id）"
-// @Param request body map[string]interface{} true "{kind: \"ask_user\"|\"tool_approval\", response: object}"
+// @Param request body map[string]interface{} true "{kind: \"ask_user\"|\"tool_approval\"|\"page_action\", response: object}"
 // @Success      200        {object}  map[string]interface{}  "{success: true, resumed: bool}"
 // @Failure      400        {object}  errors.AppError         "回答不合法或交互已结束"
 // @Failure      404        {object}  errors.AppError         "交互不存在"

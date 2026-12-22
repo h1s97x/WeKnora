@@ -35,6 +35,10 @@ export interface MCPService {
     // Secret of client_id. Like api_key it is never returned; edits go
     // through the /credentials subresource.
     client_secret?: string
+    // Per-request headers filled from session secrets on tool calls. On
+    // update, omitting the field keeps the stored list and [] clears it.
+    // Returned only to callers allowed to see custom_headers.
+    dynamic_headers?: MCPDynamicHeader[]
   }
   advanced_config?: {
     timeout?: number
@@ -58,6 +62,16 @@ export interface MCPService {
     stale: boolean
     synced_at: string
   }
+}
+
+// Maps a session secret (set through the session secrets API) to a request
+// header. Holds names only, never values.
+export interface MCPDynamicHeader {
+  header: string
+  source: 'session_secret'
+  name: string
+  // When set, a tool call fails if the session has no value for name.
+  required?: boolean
 }
 
 export interface MCPTool {
@@ -132,8 +146,12 @@ export async function createMCPService(data: Partial<MCPService>): Promise<MCPSe
   return response.data
 }
 
+// Fields to change. expected_updated_at is the updated_at the caller last read;
+// when set, the server answers 409 instead of overwriting a newer change.
+export type MCPServiceUpdate = Partial<MCPService> & { expected_updated_at?: string }
+
 // Update an existing MCP service
-export async function updateMCPService(id: string, data: Partial<MCPService>): Promise<MCPService> {
+export async function updateMCPService(id: string, data: MCPServiceUpdate): Promise<MCPService> {
   const response: any = await put(`/api/v1/mcp-services/${id}`, data)
   return response.data
 }
@@ -291,12 +309,41 @@ export async function revokeMCPOAuthToken(serviceId: string): Promise<void> {
 
 export async function resolveToolApproval(
   pendingId: string,
-  body: { decision: 'approve' | 'reject'; modified_args?: Record<string, unknown>; reason?: string }
+  body: {
+    decision: 'approve' | 'reject'
+    modified_args?: Record<string, unknown>
+    reason?: string
+    allow_in_session?: boolean
+    scope?: 'once' | 'session'
+    access?: 'read' | 'write'
+  }
 ): Promise<{ resumed: boolean }> {
   const res: any = await post(`/api/v1/agent/tool-approvals/${encodeURIComponent(pendingId)}`, body)
   // resumed: the run had been suspended and now continues on the server;
   // the client must re-attach to the message's stream.
   return { resumed: Boolean(res?.resumed) }
+}
+
+// A remembered "allow for this conversation" approval.
+export interface AgentGrant {
+  id: string
+  scope: string
+  scope_id: string
+  grant_key: string
+  label: string
+  created_at: string
+  last_used_at?: string
+}
+
+// The current user's grants in a conversation, including those approved in
+// its delegated sub-tasks.
+export async function listAgentGrants(sessionId: string): Promise<AgentGrant[]> {
+  const res: any = await get(`/api/v1/agent/grants?session_id=${encodeURIComponent(sessionId)}`)
+  return Array.isArray(res?.data) ? res.data : []
+}
+
+export async function revokeAgentGrant(id: string): Promise<void> {
+  await del(`/api/v1/agent/grants/${encodeURIComponent(id)}`)
 }
 
 // Answer a prompt the agent raised (ask_user, tool approval) with the kind's

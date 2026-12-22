@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/agent/approval"
+	"github.com/Tencent/WeKnora/internal/agent/policy"
 	"github.com/Tencent/WeKnora/internal/event"
 	"github.com/Tencent/WeKnora/internal/mcp"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -88,7 +89,9 @@ type approvedOAuthGate struct {
 	oauthPrompts *int
 }
 
-func (approvedOAuthGate) NeedsApproval(context.Context, uint64, string, string) bool { return true }
+func (approvedOAuthGate) Action(context.Context, uint64, string, *types.MCPTool) policy.Action {
+	return policy.Action{Risk: policy.RiskWrite, Always: true}
+}
 
 func (approvedOAuthGate) IsEnabled(context.Context, uint64, string, string) (bool, error) {
 	return true, nil
@@ -213,7 +216,10 @@ func TestOAuthRetryRecyclesOnlyOutdatedConnections(t *testing.T) {
 			}}
 			sess := &MCPOAuthSession{EventBus: event.NewEventBus(), ApprovalCtx: ctx, ExecTimeout: 5 * time.Second}
 
-			aliceConn, err := getOrCreateMCPClientWithOAuthRetry(ctx, manager, service, gate, sess, "tool", "call-1")
+			aliceConn, _, cancel, err := getOrCreateMCPClientWithOAuthRetry(
+				ctx, manager, service, gate, sess, "tool", "call-1",
+			)
+			defer cancel()
 			require.NoError(t, err)
 			require.True(t, aliceConn.IsConnected())
 			require.Equal(t, tc.otherUserSurvives, bobConn.IsConnected())

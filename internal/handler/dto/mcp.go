@@ -23,19 +23,19 @@ import (
 // "configured / not configured" badge without an additional round-trip.
 type MCPServiceResponse struct {
 	UsageInstructions string                   `json:"usage_instructions"`
-	ID                string                   `json:"id"`
+	ID                string                   `json:"id" extensions:"x-agent=mcp_service_id"`
 	TenantID          uint64                   `json:"tenant_id"`
-	Name              string                   `json:"name"`
-	Description       string                   `json:"description"`
-	Enabled           bool                     `json:"enabled"`
-	TransportType     types.MCPTransportType   `json:"transport_type"`
+	Name              string                   `json:"name" extensions:"x-agent"`
+	Description       string                   `json:"description" extensions:"x-agent"`
+	Enabled           bool                     `json:"enabled" extensions:"x-agent"`
+	TransportType     types.MCPTransportType   `json:"transport_type" extensions:"x-agent"`
 	URL               *string                  `json:"url,omitempty"`
 	Headers           types.MCPHeaders         `json:"headers,omitempty"`
-	AuthConfig        *MCPAuthConfigResponse   `json:"auth_config,omitempty"`
+	AuthConfig        *MCPAuthConfigResponse   `json:"auth_config,omitempty" extensions:"x-agent"`
 	AdvancedConfig    *types.MCPAdvancedConfig `json:"advanced_config,omitempty"`
 	StdioConfig       *types.MCPStdioConfig    `json:"stdio_config,omitempty"`
 	EnvVars           types.MCPEnvVars         `json:"env_vars,omitempty"`
-	IsBuiltin         bool                     `json:"is_builtin"`
+	IsBuiltin         bool                     `json:"is_builtin" extensions:"x-agent"`
 	CreatedAt         time.Time                `json:"created_at"`
 	UpdatedAt         time.Time                `json:"updated_at"`
 	// Credentials is the per-field "configured?" map. Embedded on the main
@@ -62,12 +62,14 @@ type MCPCatalogSummary struct {
 // configuration and are safe to echo back so the UI can render the current
 // strategy.
 type MCPAuthConfigResponse struct {
-	AuthType              types.MCPAuthType `json:"auth_type,omitempty"`
+	AuthType              types.MCPAuthType `json:"auth_type,omitempty" extensions:"x-agent"`
 	APIKeyHeader          string            `json:"api_key_header,omitempty"`
 	CustomHeaders         map[string]string `json:"custom_headers,omitempty"`
 	Scopes                []string          `json:"scopes,omitempty"`
 	AuthServerMetadataURL string            `json:"auth_server_metadata_url,omitempty"`
 	ClientID              string            `json:"client_id,omitempty"`
+	// DynamicHeaders lists header and session secret names, never values.
+	DynamicHeaders []types.MCPDynamicHeader `json:"dynamic_headers,omitempty"`
 }
 
 // CredentialFieldMetadata reports whether a credential field has a value
@@ -119,9 +121,11 @@ func NewMCPServiceResponse(ctx context.Context, svc *types.MCPService) *MCPServi
 			Scopes:                svc.AuthConfig.Scopes,
 			AuthServerMetadataURL: svc.AuthConfig.AuthServerMetadataURL,
 			ClientID:              svc.AuthConfig.ClientID,
+			DynamicHeaders:        svc.AuthConfig.DynamicHeaders,
 		}
 		if !includeDetail {
 			auth.CustomHeaders = nil
+			auth.DynamicHeaders = nil
 		}
 		resp.AuthConfig = auth
 	}
@@ -201,7 +205,7 @@ func AttachMCPCatalogs(
 		}
 		resp[i].Catalog = &MCPCatalogSummary{
 			ToolCount: summary.ToolCount,
-			Stale:     summary.ConfigFingerprint != types.MCPConfigFingerprint(service),
+			Stale:     !types.MatchesMCPConfig(service, summary.ConfigFingerprint),
 			SyncedAt:  summary.SyncedAt,
 		}
 	}
