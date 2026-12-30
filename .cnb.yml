@@ -1,43 +1,5 @@
-# 上游同步流水线
-#
-# 当前仓库是 Tencent/WeKnora 的同步镜像，本文件负责把上游 GitHub 仓库的代码同步过来。
-#   - 自动：每天定时拉取上游并推进 main
-#   - 手动：分支详情页「同步上游」按钮，按需触发（可选强制覆盖）
-#
-# 上游地址可通过仓库环境变量 UPSTREAM_URL 覆盖，无需改动本文件。
-
-# 公共片段：脚本任务的环境变量与执行内容，供下面各事件复用
-.sync-env: &sync-env
-  UPSTREAM_URL: ${UPSTREAM_URL:-https://github.com/Tencent/WeKnora.git}
-  TARGET_URL: ${CNB_REPO_URL_HTTPS}.git
-
-$:
-  # ---------- 手动同步：页面按钮触发 ----------
-  # 按钮在 .cnb/web_trigger.yml 中配置，事件名 web_trigger_sync_upstream
-  web_trigger_sync_upstream:
-    - name: sync-upstream-manual
-      env: *sync-env
-      stages:
-        - name: sync from upstream
-          image: alpine/git:latest
-          script: |
-            set -e
-            git config --global --add safe.directory "$CNB_BUILD_WORKSPACE"
-            FORCE="${FORCE:-false}" bash scripts/sync-upstream.sh "${SYNC_BRANCH:-main}"
-
+# 上游自动/手动同步已停用；仅保留 CNB main 推送到 GitHub 镜像 (h1s97x/WeKnora) 的反向同步。
 main:
-  # ---------- 自动同步：每天 03:30 (Asia/Shanghai) 定时拉取上游 ----------
-  # 注意：定时任务须挂在具体分支名下，分支名不支持 glob
-  "crontab: 30 3 * * *":
-    - name: sync-upstream-scheduled
-      env: *sync-env
-      stages:
-        - name: sync from upstream
-          image: alpine/git:latest
-          script: |
-            set -e
-            git config --global --add safe.directory "$CNB_BUILD_WORKSPACE"
-            bash scripts/sync-upstream.sh main
   push:
     - name: sync-to-github
       imports:
